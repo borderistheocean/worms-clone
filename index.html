@@ -10,7 +10,7 @@
   #wrap { position: relative;
     width:  min(92vw, calc(92vh * 16 / 9));
     height: min(92vh, calc(92vw * 9 / 16)); }
-  canvas { image-rendering: pixelated; image-rendering: crisp-edges;
+  canvas {
     width: 100%; height: 100%; background: #000; display: block;
     box-shadow: 0 0 20px #000; cursor: none; }
   #hud { margin-top: 8px; text-align: center; font-size: 12px;
@@ -22,8 +22,19 @@
   <canvas id="c" width="480" height="270"></canvas>
 </div>
 <div id="hud">Press [1] or [2] on the screen to choose your control scheme</div>
+<script src="progression.js"></script>
+<script src="game-config.js"></script>
 <script>
 (() => {
+  const query = new URLSearchParams(location.search);
+  const survivalConfig = query.get('debug') === 'true' ? null : globalThis.survivalConfig;
+  const requestedWave = Number(query.get('wave'));
+  const startWave = survivalConfig && Number.isInteger(requestedWave) && requestedWave >= 1
+    ? Math.min(requestedWave, 10000) : 1;
+  const seedParameter = query.get('seed');
+  const rotationSeed = seedParameter !== null ? Number(seedParameter) >>> 0 : Math.floor(Math.random() * 4294967296);
+  let survivalRun;
+  let runXp = 0;
   const W = 480, H = 270;
   const WORLD_W = 960;
   let cameraX = 0;
@@ -37,9 +48,9 @@
     const hud = document.getElementById('hud');
     if (!hud) return;
     if (controlMode === 'contra') {
-      hud.textContent = "A/D Run • W/S/Diagonals Aim (Steers Missiles) • K Jump • J Shoot • L Grenade • C Duck • U/I Weapon • Shift Slo-Mo • P Pause";
+      hud.textContent = "A/D Run • W/S/Diagonals Aim (Steers Missiles) • K Jump (hold for Jetpack) • J Shoot • L Grenade • C Duck • U/I Weapon • Shift Slo-Mo • P Pause";
     } else {
-      hud.textContent = "A/D or ←/→ Move • S/↓ Duck • W/Space Jump • Left-click Shoot • Right-click/Shift Slo-mo • Scroll/Q Weapon • P Pause";
+      hud.textContent = "A/D or ←/→ Move • S/↓ Duck • W/Space/↑ Jump (hold for Jetpack) • Left-click Shoot • Right-click/Shift Slo-mo • Scroll/Q Weapon • P Pause";
     }
   }
 
@@ -340,6 +351,8 @@
     deathTimer: 0,
     walkPhase: 0,
     jumpCharge: 0,
+    jumpHeldFrames: 0,
+    jetpackActive: false,
     breathT: 0,
     ducking: false,
     cooking: false,
@@ -349,6 +362,12 @@
   const STAND_H = 10;
   const DUCK_H  = 6;
   const JUMP_CHARGE_FRAMES = 6;
+  const JETPACK_HOLD_FRAMES = 8;
+  const JETPACK_THRUST = 0.36;
+  const JETPACK_MAX_RISE_SPEED = 2.8;
+  const JETPACK_MAX_FUEL = 180;
+  const JETPACK_REFUEL_PER_TICK = 2;
+  let jetpackFuel = JETPACK_MAX_FUEL;
 
   function playerCollidesAt(px, py) {
     const x0 = Math.floor(px - player.w / 2);
@@ -416,7 +435,7 @@
       return;
     }
 
-    if (controlMode === 'contra') {
+    if (controlMode === 'contra' && weapon !== 'blade') {
       let aimX = 0, aimY = 0;
       if (keys['arrowleft']  || keys['a']) aimX -= 1;
       if (keys['arrowright'] || keys['d']) aimX += 1;
@@ -460,8 +479,21 @@
     if (ax !== 0 && player.onGround) player.walkPhase++;
     else player.walkPhase = 0;
 
-    player.vy += 0.18;
-    if (player.vy > 5) player.vy = 5;
+    const jumpHeld = jumpKeys[controlMode].some(key => keys[key]);
+    player.jumpHeldFrames = jumpHeld
+      ? Math.min(player.jumpHeldFrames + 1, JETPACK_HOLD_FRAMES)
+      : 0;
+    player.jetpackActive = player.jumpHeldFrames === JETPACK_HOLD_FRAMES
+      && !player.onGround && !player.ducking && jetpackFuel > 0;
+    if (player.jetpackActive) {
+      jetpackFuel = Math.max(0, jetpackFuel - 1);
+    } else if (player.onGround) {
+      jetpackFuel = Math.min(JETPACK_MAX_FUEL, jetpackFuel + JETPACK_REFUEL_PER_TICK);
+    }
+
+    player.vy = player.jetpackActive
+      ? Math.max(-JETPACK_MAX_RISE_SPEED, player.vy + 0.18 - JETPACK_THRUST)
+      : Math.min(5, player.vy + 0.18);
 
     let mx = player.vx;
     const stepDir = mx > 0 ? 1 : -1;
@@ -490,6 +522,10 @@
     player.onGround = false;
     for (let s = 0; s < ysteps; s++) {
       const tryY = player.y + ydir;
+      if (player.jetpackActive && ydir < 0 && tryY < player.h + 2) {
+        player.vy = 0;
+        break;
+      }
       if (!playerCollidesAt(player.x, tryY)) {
         player.y = tryY;
       } else {
@@ -526,14 +562,16 @@
 
     if (player.y > H + 50) {
       player.x = W / 2; player.y = 20; player.vx = 0; player.vy = 0;
+      resetWaves();
     }
   }
 
   function updateCamera() {
     const targetX = Math.max(0, Math.min(WORLD_W - W, player.x - W / 2));
     cameraX = targetX;
-    if (controlMode !== 'contra' && typeof mouseScreenX === 'number') {
-      mouseX = mouseScreenX + cameraX;
+    if ((controlMode !== 'contra' || weapon === 'blade') && typeof mouseScreenX === 'number') {
+      mouseX = cameraX + mouseScreenX;
+      mouseY = mouseScreenY;
     }
   }
 
@@ -634,6 +672,7 @@
       patrolTimer: 60 + ((Math.random() * 90) | 0),
       walkPhase: 0,
       jumpCharge: 0,
+      landingSquash: 0,
       breathT: Math.random() * 100,
       onGround: false,
       hitFlash: 0,
@@ -684,7 +723,8 @@
   }
 
   function damageGroundAlien(a, dmg, knockX, knockY) {
-    if (a.dead) return;
+    if (a.dead || dmg <= 0) return;
+    awardHitXp(a.x, a.y - a.h);
     a.hp -= dmg;
     a.hitFlash = 6;
     hits++;
@@ -707,6 +747,7 @@
     if (a.hp <= 0) {
       a.dead = true;
       killCount++;
+      awardEnemyXp('alien');
       hitStopFrames = Math.max(hitStopFrames, 2);
       flashes.push({ x: a.x, y: a.y - a.h / 2, r: 10, maxLife: 10, life: 10, color: '#a0e040', explosion: true });
 
@@ -726,9 +767,9 @@
       spawnAlienGibs(a, knockX || 0, knockY || -1);
 
       // Dead aliens drop health packs
-      spawnPack(a.x, 'health', a.y - a.h / 2);
+      if (!survivalConfig) spawnPack(a.x, 'health', a.y - a.h / 2);
 
-      if (!DEBUG && nextDropIndex < WEAPON_DROPS.length && killCount >= WEAPON_DROPS[nextDropIndex].kill) {
+      if (!survivalConfig && !DEBUG && nextDropIndex < WEAPON_DROPS.length && killCount >= WEAPON_DROPS[nextDropIndex].kill) {
         spawnPack(a.x + (Math.random() - 0.5) * 15, WEAPON_DROPS[nextDropIndex].kind, a.y - a.h / 2);
         nextDropIndex++;
       }
@@ -802,6 +843,7 @@
   }
 
   function ejectCrewFromUfo(u) {
+    if (survivalConfig) return;
     const crewCount = 1 + (Math.random() < 0.45 ? 1 : 0);
     for (let c = 0; c < crewCount; c++) {
       const ejectSpeed = 1.6 + Math.random() * 1.5;
@@ -835,6 +877,9 @@
       if (a.hitFlash > 0) a.hitFlash--;
       if (a.digCd > 0) a.digCd--;
       a.breathT++;
+      a.landingSquash *= 0.72;
+      const wasGrounded = a.onGround;
+      const previousX = a.x;
 
       const acy = a.y - a.h / 2;
       const dx = pcx - a.x;
@@ -948,9 +993,6 @@
       const targetVx = moveDir * 0.5;
       a.vx = a.vx * 0.8 + targetVx * 0.2;
 
-      if (Math.abs(a.vx) > 0.1 && a.onGround) a.walkPhase++;
-      else if (a.onGround) a.walkPhase = 0;
-
       a.vy += 0.18;
       if (a.vy > 5) a.vy = 5;
 
@@ -958,7 +1000,7 @@
       const stepDir = mx > 0 ? 1 : -1;
       let steps = Math.ceil(Math.abs(mx));
       for (let s = 0; s < steps; s++) {
-        const tryX = a.x + stepDir;
+        const tryX = a.x + stepDir * Math.min(1, Math.abs(mx) - s);
         if (!alienCollidesAt(tryX, a.y, a.w, a.h)) {
           a.x = tryX;
         } else {
@@ -983,11 +1025,12 @@
       }
 
       let my = a.vy;
+      const fallSpeed = a.vy;
       const ydir = my > 0 ? 1 : -1;
       let ysteps = Math.ceil(Math.abs(my));
       a.onGround = false;
       for (let s = 0; s < ysteps; s++) {
-        const tryY = a.y + ydir;
+        const tryY = a.y + ydir * Math.min(1, Math.abs(my) - s);
         if (!alienCollidesAt(a.x, tryY, a.w, a.h)) {
           a.y = tryY;
         } else {
@@ -997,7 +1040,15 @@
         }
       }
 
+      if (a.onGround) {
+        a.walkPhase += Math.abs(a.x - previousX) * 0.65;
+        if (!wasGrounded && fallSpeed > 0.5) {
+          a.landingSquash = Math.min(1.5, fallSpeed * 0.45);
+        }
+      }
+
       if (a.y > H + 40) {
+        awardEnemyXp('alien');
         groundAliens.splice(i, 1);
         continue;
       }
@@ -1006,19 +1057,21 @@
     }
   }
 
-  function renderGroundAliens() {
-    for (const a of groundAliens) {
+  function renderGroundAliens(target = ctx, aliens = groundAliens) {
+    const ctx = target;
+    for (const a of aliens) {
       const flash = a.hitFlash > 0;
       const crouched = a.jumpCharge > 0;
-      const squish = crouched ? 1 : 0;
+      const squish = (crouched ? (4 - a.jumpCharge) * 0.5 : 0) + a.landingSquash;
       const calm = !crouched && a.onGround;
       const breathCycle = Math.sin(a.breathT * 0.08);
-      const breathBob = calm && breathCycle > 0.5 ? 1 : 0;
-      const walking = a.walkPhase > 0 && a.onGround && !crouched;
-      const walkBob = walking && (((a.walkPhase >> 2) % 4) === 1) ? -1 : 0;
+      const walking = Math.abs(a.vx) > 0.05 && a.onGround && !crouched;
+      const breathBob = calm && !walking ? breathCycle * 0.25 : 0;
+      const walkBob = walking ? -Math.abs(Math.sin(a.walkPhase)) * 0.8 : 0;
+      const jumpStretch = !a.onGround ? Math.max(0, -a.vy) * 0.25 : 0;
 
-      const ax = Math.floor(a.x - a.w / 2);
-      const ay = Math.floor(a.y - a.h) + squish + breathBob + walkBob;
+      const ax = a.x - a.w / 2;
+      const ay = a.y - a.h + squish + breathBob + walkBob - jumpStretch;
 
       ctx.fillStyle = flash ? '#fff' : '#0a200d';
       ctx.fillRect(ax - 1, ay - 1, a.w + 2, 4);
@@ -1026,7 +1079,7 @@
       ctx.fillRect(ax, ay, a.w, 3);
 
       const bodyTop = ay + 3;
-      const bodyBottom = Math.floor(a.y) - 2;
+      const bodyBottom = a.y - 2 + squish * 0.3;
       const bodyH = Math.max(1, bodyBottom - bodyTop);
 
       ctx.fillStyle = flash ? '#fff' : '#08170b';
@@ -1067,16 +1120,17 @@
 
       ctx.fillStyle = flash ? '#fff' : '#0f3314';
       const legY = bodyBottom;
-      const baseBottom = Math.floor(a.y);
+      const baseBottom = a.y;
       const legLeftX  = ax + 1;
       const legRightX = ax + a.w - 2;
 
       function alienLegFootY(col, top) {
+        col = Math.floor(col);
         if (!a.onGround) return baseBottom;
         if (col < 0 || col >= WORLD_W) return baseBottom;
         const minY = top + 1;
         const maxY = baseBottom + 3;
-        for (let yy = minY; yy <= maxY; yy++) {
+        for (let yy = Math.ceil(minY); yy <= maxY; yy++) {
           if (yy >= H) return yy;
           if (yy >= 0 && grid[idx(col, yy)] === 1) return yy;
         }
@@ -1096,25 +1150,33 @@
         drawAlienLeg(legLeftX,  legY + 1);
         drawAlienLeg(legRightX, legY + 1);
       } else if (!a.onGround) {
-        ctx.fillRect(legLeftX,  legY + 1, 1, 2);
-        ctx.fillRect(legRightX, legY + 1, 1, 2);
+        const tuck = Math.max(0, -a.vy) * 0.45;
+        ctx.fillRect(legLeftX - 0.5, legY, 1, 2 - tuck * 0.5);
+        ctx.fillRect(legRightX + 0.5, legY, 1, 2 - tuck * 0.5);
+        ctx.fillStyle = flash ? '#fff' : '#80ff40';
+        ctx.fillRect(legLeftX - 0.5 + a.facing, baseBottom - tuck, 1.5, 1);
+        ctx.fillRect(legRightX + 0.5 + a.facing, baseBottom - tuck * 0.7, 1.5, 1);
       } else if (Math.abs(a.vx) > 0.05) {
-        const phase = (a.walkPhase >> 2) & 1;
-        const frontDX = a.facing;
-        const backDX  = -a.facing;
-        if (phase === 0) {
-          drawAlienLeg(legLeftX  + frontDX, legY);
-          drawAlienLeg(legRightX + backDX,  legY + 1);
-        } else {
-          drawAlienLeg(legLeftX  + backDX,  legY + 1);
-          drawAlienLeg(legRightX + frontDX, legY);
+        const stride = Math.sin(a.walkPhase) * 1.5;
+        for (const [hipX, phase] of [[legLeftX, 1], [legRightX, -1]]) {
+          const footX = hipX + stride * phase;
+          const lift = Math.max(0, Math.cos(a.walkPhase) * phase) * 1.2;
+          const footY = alienLegFootY(footX, legY) - lift;
+          ctx.strokeStyle = flash ? '#fff' : '#0f3314';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(hipX + 0.5, legY);
+          ctx.lineTo(footX + 0.5, footY);
+          ctx.stroke();
+          ctx.fillStyle = flash ? '#fff' : '#80ff40';
+          ctx.fillRect(footX, footY - 1, 1.5, 1);
         }
       } else {
         drawAlienLeg(legLeftX,  legY);
         drawAlienLeg(legRightX, legY);
       }
 
-      if (a.hp < a.maxHp) {
+      if (target === canvas.getContext('2d') && a.hp < a.maxHp) {
         const hpW = a.w + 3;
         const hpx = Math.floor(a.x - hpW / 2);
         const hpy = ay - 4;
@@ -1127,15 +1189,29 @@
   }
 
   function render() {
+    bladeView.x = cameraX;
+    bladeView.y = 0;
+    bladeView.zoom = 1;
+    // Draw text at display resolution while keeping game coordinates in logical pixels.
+    const { width, height } = canvas.getBoundingClientRect();
+    const pixelRatio = window.devicePixelRatio;
+    const pixelWidth = Math.max(1, Math.round(width * pixelRatio));
+    const pixelHeight = Math.max(1, Math.round(height * pixelRatio));
+    if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+    if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+    const displayScaleX = pixelWidth / W;
+    const displayScaleY = pixelHeight / H;
+    ctx.imageSmoothingEnabled = false;
+    ctx.setTransform(displayScaleX, 0, 0, displayScaleY, 0, 0);
+
     if (!controlMode) {
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.fillStyle = '#0a0a0f';
       ctx.fillRect(0, 0, W, H);
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.font = 'bold 20px monospace';
       ctx.fillStyle = '#000';
-      ctx.fillText("TRY 'N' SURVIVE", W / 2 + 1, H / 2 - 49);
+      ctx.fillText("TRY 'N' SURVIVE", W / 2 + 0.5, H / 2 - 49.5);
       ctx.fillStyle = '#ffe060';
       ctx.fillText("TRY 'N' SURVIVE", W / 2, H / 2 - 50);
 
@@ -1158,11 +1234,11 @@
     }
 
     const SHAKE_MAX = 1.2;
-    const s = shakeTrauma * shakeTrauma;
+    const s = weapon === 'blade' ? 0 : shakeTrauma * shakeTrauma;
     const shakeX = (Math.random() * 2 - 1) * SHAKE_MAX * s;
     const shakeY = (Math.random() * 2 - 1) * SHAKE_MAX * s;
     const scale = 1 + 0.01 * s;
-    ctx.setTransform(scale, 0, 0, scale,
+    ctx.transform(scale, 0, 0, scale,
       shakeX - (scale - 1) * (W / 2),
       shakeY - (scale - 1) * (H / 2));
 
@@ -1229,7 +1305,9 @@
     if (terrainDirty) renderTerrain();
 
     ctx.save();
-    ctx.translate(-cameraX, 0);
+    ctx.translate(W / 2, H / 2);
+    ctx.scale(bladeView.zoom, bladeView.zoom);
+    ctx.translate(-(bladeView.x + W / (2 * bladeView.zoom)), -(bladeView.y + H / (2 * bladeView.zoom)));
 
     for (const f of flashes) {
       if (!f.explosion) continue;
@@ -1264,6 +1342,37 @@
     renderHullDebris();
     renderLasers();
     renderPacks();
+    for (const piece of bladePieces) {
+      ctx.save();
+      ctx.translate(piece.x, piece.y);
+      ctx.rotate(piece.angle);
+      ctx.globalAlpha = Math.min(1, piece.life / 30);
+      ctx.drawImage(piece.image, -piece.width / 2, -piece.height / 2, piece.width, piece.height);
+      ctx.restore();
+    }
+
+    ctx.save();
+    if (sliceStart && bladeModeActive()) {
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 0.75;
+      ctx.beginPath();
+      ctx.moveTo(sliceStart.x, sliceStart.y);
+      ctx.lineTo(mouseX, mouseY);
+      ctx.stroke();
+    }
+    for (const slice of bladeSlices) {
+      ctx.globalAlpha = Math.min(1, slice.life / 150);
+      ctx.strokeStyle = '#70dcff';
+      ctx.lineWidth = 1.5 / bladeView.zoom;
+      ctx.beginPath();
+      ctx.moveTo(slice.x0, slice.y0);
+      ctx.lineTo(slice.x1, slice.y1);
+      ctx.stroke();
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 0.5 / bladeView.zoom;
+      ctx.stroke();
+    }
+    ctx.restore();
 
     for (const beam of playerBeams) {
       const t = beam.life / beam.maxLife;
@@ -1372,6 +1481,14 @@
       const px = Math.floor(player.x - player.w / 2);
       const py = Math.floor(player.y - player.h) + squish + breathBob + walkBob;
 
+      if (player.jetpackActive && !player.onGround) {
+        const exhaustX = player.facing > 0 ? px - 2 : px + player.w;
+        ctx.fillStyle = '#ff7930';
+        ctx.fillRect(exhaustX, py + 7, 2, 4 + player.breathT % 3);
+        ctx.fillStyle = '#fff0a0';
+        ctx.fillRect(exhaustX, py + 7, 2, 2);
+      }
+
       ctx.fillStyle = '#1a0a0a';
       ctx.fillRect(px - 1, py - 1, player.w + 2, 4 + 2);
       ctx.fillStyle = '#ffd9b3';
@@ -1460,7 +1577,7 @@
       ctx.textAlign = 'center';
       ctx.textBaseline = 'bottom';
       ctx.fillStyle = '#000';
-      ctx.fillText(remain.toFixed(1), Math.floor(handX) + 1, Math.floor(handY) - 2);
+      ctx.fillText(remain.toFixed(1), Math.floor(handX) + 0.5, Math.floor(handY) - 2.5);
       ctx.fillStyle = remain < 0.6 ? '#ff5050' : '#ffffff';
       ctx.fillText(remain.toFixed(1), Math.floor(handX), Math.floor(handY) - 3);
       ctx.textAlign = 'start';
@@ -1474,14 +1591,14 @@
       const remain = Math.max(0, g.fuse / 60);
       const tx = Math.floor(g.x), ty = Math.floor(g.y) - 3;
       ctx.fillStyle = '#000';
-      ctx.fillText(remain.toFixed(1), tx + 1, ty + 1);
+      ctx.fillText(remain.toFixed(1), tx + 0.5, ty + 0.5);
       ctx.fillStyle = remain < 0.6 ? '#ff5050' : '#ffffff';
       ctx.fillText(remain.toFixed(1), tx, ty);
     }
     ctx.textAlign = 'start';
     ctx.textBaseline = 'alphabetic';
 
-    if (!player.dead && !player.cooking) {
+    if (!player.dead && (!player.cooking || weapon === 'blade')) {
       const gx0 = player.x;
       const gy0 = player.y - player.h / 2;
       const adx = mouseX - gx0, ady = mouseY - gy0;
@@ -1495,7 +1612,15 @@
       ctx.translate(gx0 + jx, gy0 + jy);
       ctx.rotate(ang + jr);
       if (adx < 0) ctx.scale(1, -1);
-      if (weapon === 'pistol') {
+      if (weapon === 'blade') {
+        ctx.fillStyle = '#17232d'; ctx.fillRect(0, -2, 5, 3);
+        ctx.fillStyle = '#d5a44c'; ctx.fillRect(4, -4, 1.5, 7);
+        ctx.fillStyle = '#80dcff'; ctx.fillRect(5.5, -3, 15, 2);
+        ctx.fillStyle = '#ffffff'; ctx.fillRect(5.5, -1, 15, 1);
+        ctx.fillStyle = '#80dcff';
+        ctx.beginPath(); ctx.moveTo(20.5, -3); ctx.lineTo(24, -1); ctx.lineTo(20.5, 0); ctx.fill();
+        ctx.fillStyle = '#ffd9b3'; ctx.fillRect(1, -1, 2, 2);
+      } else if (weapon === 'pistol') {
         ctx.fillStyle = '#444'; ctx.fillRect(0, -1, 5, 2);
         ctx.fillStyle = '#222'; ctx.fillRect(1, 0, 2, 3);
       } else if (weapon === 'mg') {
@@ -1543,7 +1668,7 @@
     }
     ctx.restore();
 
-    if (controlMode !== 'contra') {
+    if (controlMode !== 'contra' && weapon !== 'blade') {
       const mx = Math.floor(mouseX - cameraX), my = Math.floor(mouseY);
       ctx.lineWidth = 1;
       if (weapon === 'mg') {
@@ -1595,7 +1720,7 @@
       ctx.textAlign = 'center';
       ctx.textBaseline = 'bottom';
       ctx.fillStyle = '#000';
-      ctx.fillText('BUILD', W / 2 + 1, my);
+      ctx.fillText('BUILD', W / 2 + 0.5, my - 0.5);
       ctx.fillStyle = '#ffe0b0';
       ctx.fillText('BUILD', W / 2, my - 1);
       ctx.textAlign = 'start';
@@ -1648,7 +1773,7 @@
           const dist = Math.floor(Math.hypot(u.x - guidedRocket.x, u.y - guidedRocket.y));
           const tx = Math.floor(u.x);
           const ty = Math.floor(u.y + hh) + 2;
-          ctx.fillStyle = '#000'; ctx.fillText(dist + 'm', tx + 1, ty + 1);
+          ctx.fillStyle = '#000'; ctx.fillText(dist + 'm', tx + 0.5, ty + 0.5);
           ctx.fillStyle = '#ffffff'; ctx.fillText(dist + 'm', tx, ty);
         }
         for (const a of groundAliens) {
@@ -1661,7 +1786,7 @@
           const dist = Math.floor(Math.hypot(a.x - guidedRocket.x, a.y - guidedRocket.y));
           const tx = Math.floor(a.x);
           const ty = Math.floor(a.y) + 2;
-          ctx.fillStyle = '#000'; ctx.fillText(dist + 'm', tx + 1, ty + 1);
+          ctx.fillStyle = '#000'; ctx.fillText(dist + 'm', tx + 0.5, ty + 0.5);
           ctx.fillStyle = '#40ff50'; ctx.fillText(dist + 'm', tx, ty);
         }
         ctx.textAlign = 'start';
@@ -1693,7 +1818,7 @@
         ctx.textAlign = 'center';
         ctx.textBaseline = 'bottom';
         ctx.fillStyle = '#000';
-        ctx.fillText('SLO MO', W / 2 + 1, my);
+        ctx.fillText('SLO MO', W / 2 + 0.5, my - 0.5);
         ctx.fillStyle = '#cfe8ff';
         ctx.fillText('SLO MO', W / 2, my - 1);
         ctx.textAlign = 'start';
@@ -1702,6 +1827,72 @@
       }
     }
 
+    if (!player.dead) {
+      const barW = 64, barH = 4;
+      const barX = W - barW - 10, barY = H - 14;
+      const fuelFraction = jetpackFuel / JETPACK_MAX_FUEL;
+      ctx.save();
+      ctx.fillStyle = '#000';
+      ctx.fillRect(barX - 1, barY - 1, barW + 2, barH + 2);
+      ctx.fillStyle = '#28343c';
+      ctx.fillRect(barX, barY, barW, barH);
+      ctx.fillStyle = fuelFraction < 0.2 ? '#ff6040' : '#60d8ff';
+      ctx.fillRect(barX, barY, Math.round(barW * fuelFraction), barH);
+      ctx.font = '7px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      const label = jetpackFuel === 0 ? 'JETPACK EMPTY' : 'JETPACK';
+      ctx.fillStyle = '#000';
+      ctx.fillText(label, barX + barW / 2 + 0.5, barY - 1.5);
+      ctx.fillStyle = '#cfe8ff';
+      ctx.fillText(label, barX + barW / 2, barY - 2);
+      ctx.restore();
+    }
+
+    if (!player.dead) {
+      const hpW = 16;
+      const hpy = (player.y - player.h - bladeView.y) * bladeView.zoom - 4;
+      ctx.fillStyle = '#000';
+      const healthX = (player.x - bladeView.x) * bladeView.zoom - hpW / 2;
+      ctx.fillRect(healthX - 1, hpy - 1, hpW + 2, 3);
+      ctx.fillStyle = player.hp > 50 ? '#3ad14a' : player.hp > 20 ? '#e0c020' : '#d03030';
+      ctx.fillRect(healthX, hpy, Math.round((player.hp / MAX_HP) * hpW), 1);
+
+      const wpnDef = WEAPONS[weapon];
+      const reloadTotal = burstLocked ? (wpnDef.burstCooldown || wpnDef.interval) : wpnDef.interval;
+      if (fireCooldown > 0 && reloadTotal > 0) {
+        const filled = Math.max(0, Math.min(1, 1 - fireCooldown / reloadTotal));
+        ctx.fillStyle = '#000';
+        ctx.fillRect(healthX - 1, hpy - 6, hpW + 2, 3);
+        ctx.fillStyle = '#3ab0ff';
+        ctx.fillRect(healthX, hpy - 5, Math.round(filled * hpW), 1);
+      }
+    }
+
+    ctx.save();
+    ctx.font = '6px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    for (const popup of xpPopups) {
+      ctx.globalAlpha = Math.min(1, popup.life / 12);
+      const x = (popup.x - bladeView.x) * bladeView.zoom;
+      const y = (popup.y - bladeView.y) * bladeView.zoom;
+      ctx.fillStyle = '#000';
+      ctx.fillText('+1 XP', x + 0.5, y + 0.5);
+      ctx.fillStyle = '#a0ff80';
+      ctx.fillText('+1 XP', x, y);
+    }
+    ctx.globalAlpha = 1;
+    ctx.font = 'bold 10px monospace';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = '#000';
+    const scoreText = survivalConfig ? 'XP ' + runXp : 'SCORE ' + score;
+    ctx.fillText(scoreText, W - 9.5, 10.5);
+    ctx.fillStyle = '#ffe060';
+    ctx.fillText(scoreText, W - 10, 10);
+    ctx.restore();
+
     if (weaponLabelTime > 0 && weaponLabelText) {
       const alpha = Math.min(1, weaponLabelTime / 20);
       ctx.globalAlpha = alpha;
@@ -1709,7 +1900,7 @@
       ctx.textBaseline = 'bottom';
       ctx.font = 'bold 14px monospace';
       ctx.fillStyle = '#000';
-      ctx.fillText(weaponLabelText, W / 2 + 1, H - 11);
+      ctx.fillText(weaponLabelText, W / 2 + 0.5, H - 11.5);
       ctx.fillStyle = '#ffe060';
       ctx.fillText(weaponLabelText, W / 2, H - 12);
       ctx.globalAlpha = 1;
@@ -1727,26 +1918,16 @@
       ctx.globalAlpha = 1;
     }
 
-    if (waveBannerTime > 0 && introTimer <= 0) {
-      const alpha = Math.min(1, waveBannerTime / 30);
-      ctx.globalAlpha = alpha;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.font = 'bold 22px monospace';
-      ctx.fillStyle = '#000';
-      ctx.fillText(waveBannerText, W / 2 + 2, H / 2 + 2);
-      ctx.fillStyle = '#ffffff';
-      ctx.fillText(waveBannerText, W / 2, H / 2);
-      ctx.globalAlpha = 1;
-      ctx.textAlign = 'start';
-      ctx.textBaseline = 'alphabetic';
-    }
-
     if (!player.dead) {
       const hx = 10, hy = 10;
       ctx.save();
       ctx.translate(hx + 2, hy + 2);
-      if (weapon === 'mg') {
+      if (weapon === 'blade') {
+        ctx.fillStyle = '#364958'; ctx.fillRect(0, -1, 3, 2);
+        ctx.fillStyle = '#80dcff'; ctx.fillRect(3, -2, 9, 1);
+        ctx.fillStyle = '#ffffff'; ctx.fillRect(3, -1, 10, 1);
+        ctx.fillStyle = '#d5a44c'; ctx.fillRect(2, -3, 1, 5);
+      } else if (weapon === 'mg') {
         ctx.fillStyle = '#2a2a2a'; ctx.fillRect(0, -1, 9, 2);
         ctx.fillStyle = '#555';    ctx.fillRect(7, -2, 2, 1);
         ctx.fillStyle = '#222';    ctx.fillRect(2, 1, 3, 3);
@@ -1789,8 +1970,38 @@
       }
       ctx.restore();
       ctx.font = '5px monospace';
-      ctx.fillStyle = '#000'; ctx.fillText(WEAPONS[weapon].name, hx + 15, hy + 5);
+      ctx.fillStyle = '#000'; ctx.fillText(WEAPONS[weapon].name, hx + 14.5, hy + 4.5);
       ctx.fillStyle = '#fff'; ctx.fillText(WEAPONS[weapon].name, hx + 14, hy + 4);
+    }
+
+    if (weapon === 'blade') {
+      ctx.save();
+      ctx.font = '8px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#b8eeff';
+      ctx.fillText(bladeModeActive() ? 'BLADE MODE — drag to slice' : 'Hold Shift / right mouse for BLADE MODE', W / 2, H - 4);
+      ctx.strokeStyle = '#b8eeff';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(mouseScreenX, mouseScreenY, 3, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Draw announcements last so gameplay and HUD cannot cover them.
+    if (waveBannerTime > 0 && introTimer <= 0) {
+      const alpha = Math.min(1, waveBannerTime / 30);
+      ctx.globalAlpha = alpha;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = 'bold 22px monospace';
+      ctx.fillStyle = '#000';
+      ctx.fillText(waveBannerText, W / 2 + 1, H / 2 + 1);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(waveBannerText, W / 2, H / 2);
+      ctx.globalAlpha = 1;
+      ctx.textAlign = 'start';
+      ctx.textBaseline = 'alphabetic';
     }
 
     if (introTimer > 0 && !paused) {
@@ -1799,10 +2010,10 @@
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.font = 'bold 26px monospace';
-      ctx.fillStyle = '#000'; ctx.fillText("TRY 'N' SURVIVE", W / 2 + 2, H / 2 + 2);
+      ctx.fillStyle = '#000'; ctx.fillText("TRY 'N' SURVIVE", W / 2 + 1, H / 2 + 1);
       ctx.fillStyle = '#ffe060'; ctx.fillText("TRY 'N' SURVIVE", W / 2, H / 2);
       ctx.font = '8px monospace';
-      ctx.fillStyle = '#000'; ctx.fillText('© 2005', W / 2 + 2, H / 2 + 24);
+      ctx.fillStyle = '#000'; ctx.fillText('© 2005', W / 2 + 1, H / 2 + 23);
       ctx.fillStyle = '#fff'; ctx.fillText('© 2005', W / 2, H / 2 + 22);
       ctx.globalAlpha = 1;
       ctx.textAlign = 'start';
@@ -1823,40 +2034,20 @@
       const blockH = titleH + gapAfterTitle + stats.length * statH + gapAfterStats + hintH;
       let y = H / 2 - blockH / 2 + titleH / 2;
       ctx.font = 'bold 32px monospace';
-      ctx.fillStyle = '#000'; ctx.fillText('GAME OVER', W / 2 + 1, y + 1);
+      ctx.fillStyle = '#000'; ctx.fillText('GAME OVER', W / 2 + 0.5, y + 0.5);
       ctx.fillStyle = '#ff3030'; ctx.fillText('GAME OVER', W / 2, y);
       y += titleH / 2 + gapAfterTitle;
       ctx.font = '10px monospace';
       stats.forEach(line => {
-        ctx.fillStyle = '#000'; ctx.fillText(line, W / 2 + 1, y + 1);
+        ctx.fillStyle = '#000'; ctx.fillText(line, W / 2 + 0.5, y + 0.5);
         ctx.fillStyle = '#ffffff'; ctx.fillText(line, W / 2, y);
         y += statH;
       });
       y += gapAfterStats - statH;
-      ctx.fillStyle = '#000'; ctx.fillText('Press R to reload', W / 2 + 1, y + 1);
+      ctx.fillStyle = '#000'; ctx.fillText('Press R to reload', W / 2 + 0.5, y + 0.5);
       ctx.fillStyle = '#ffe060'; ctx.fillText('Press R to reload', W / 2, y);
       ctx.textAlign = 'start';
       ctx.textBaseline = 'alphabetic';
-    }
-
-    if (!player.dead) {
-      const hpW = 16;
-      const hpx = Math.floor(player.x - hpW / 2 - cameraX);
-      const hpy = Math.floor(player.y - player.h) - 4;
-      ctx.fillStyle = '#000';
-      ctx.fillRect(hpx - 1, hpy - 1, hpW + 2, 3);
-      ctx.fillStyle = player.hp > 50 ? '#3ad14a' : player.hp > 20 ? '#e0c020' : '#d03030';
-      ctx.fillRect(hpx, hpy, Math.round((player.hp / MAX_HP) * hpW), 1);
-
-      const wpnDef = WEAPONS[weapon];
-      const reloadTotal = burstLocked ? (wpnDef.burstCooldown || wpnDef.interval) : wpnDef.interval;
-      if (fireCooldown > 0 && reloadTotal > 0) {
-        const filled = Math.max(0, Math.min(1, 1 - fireCooldown / reloadTotal));
-        ctx.fillStyle = '#000';
-        ctx.fillRect(hpx - 1, hpy - 6, hpW + 2, 3);
-        ctx.fillStyle = '#3ab0ff';
-        ctx.fillRect(hpx, hpy - 5, Math.round(filled * hpW), 1);
-      }
     }
 
     if (paused) {
@@ -1868,10 +2059,10 @@
       const titleY = H / 2 - blockH / 2 + 14;
       const hintY  = titleY + 28;
       ctx.font = 'bold 28px monospace';
-      ctx.fillStyle = '#000'; ctx.fillText('PAUSED', W / 2 + 2, titleY + 2);
+      ctx.fillStyle = '#000'; ctx.fillText('PAUSED', W / 2 + 1, titleY + 1);
       ctx.fillStyle = '#ffffff'; ctx.fillText('PAUSED', W / 2, titleY);
       ctx.font = '10px monospace';
-      ctx.fillStyle = '#000'; ctx.fillText('Press P to resume', W / 2 + 1, hintY + 1);
+      ctx.fillStyle = '#000'; ctx.fillText('Press P to resume', W / 2 + 0.5, hintY + 0.5);
       ctx.fillStyle = '#cfe8ff'; ctx.fillText('Press P to resume', W / 2, hintY);
       ctx.textAlign = 'start';
       ctx.textBaseline = 'alphabetic';
@@ -1879,6 +2070,7 @@
   }
 
   const WEAPONS = {
+    blade:     { name: 'BLADE',      fire: () => {},         interval: 1,   auto: false },
     mg:        { name: 'MG',         fire: fireBullet,       interval: 5,   auto: true  },
     bazooka:   { name: 'BAZOOKA',    fire: fireRocket,       interval: 55,  auto: false },
     dualmg:    { name: 'DUAL MG',    fire: fireDualBullet,   interval: 6,   auto: true  },
@@ -1888,9 +2080,9 @@
     quadmg:    { name: 'QUAD MG',    fire: fireQuadBullet,   interval: 4,   auto: true  },
     bluelaser: { name: 'BLUE LASER', fire: fireBlueLaser,    interval: 3,   auto: true, burstMax: 60, burstCooldown: 240 },
   };
-  const DEBUG = new URLSearchParams(location.search).get('debug') === 'true';
-  let weaponOrder = DEBUG ? ['mg', 'bazooka', 'dualmg', 'builder', 'laser', 'triplemg', 'quadmg', 'bluelaser'] : ['mg'];
-  let unlockedWeapons = DEBUG ? new Set(['mg', 'bazooka', 'dualmg', 'builder', 'laser', 'triplemg', 'quadmg', 'bluelaser']) : new Set(['mg']);
+  const DEBUG = query.get('debug') === 'true';
+  let weaponOrder = DEBUG ? ['mg', 'bazooka', 'dualmg', 'builder', 'laser', 'triplemg', 'quadmg', 'bluelaser', 'blade'] : ['mg'];
+  let unlockedWeapons = DEBUG ? new Set(['mg', 'bazooka', 'dualmg', 'builder', 'laser', 'triplemg', 'quadmg', 'bluelaser', 'blade']) : new Set(['mg']);
   let weapon = 'mg';
   let weaponLabelTime = 0;
   let weaponLabelText = '';
@@ -1899,6 +2091,7 @@
     if (!WEAPONS[name] || weapon === name || !unlockedWeapons.has(name)) return;
     weaponCooldowns[weapon] = fireCooldown;
     weapon = name;
+    sliceStart = null;
     fireCooldown = weaponCooldowns[name] || 0;
     weaponLabelText = WEAPONS[name].name;
     weaponLabelTime = 90;
@@ -1918,6 +2111,7 @@
   }
 
   const keys = Object.create(null);
+  const jumpKeys = { mouse: [' ', 'w', 'arrowup'], contra: ['k'] };
   let jumpQueued = 0;
   const JUMP_BUFFER = 8;
 
@@ -1934,6 +2128,8 @@
     if (!wasDown && k === 'p' && !player.dead) { paused = !paused; keys[k] = true; return; }
     if (paused) { if (e.key === ' ') e.preventDefault(); return; }
 
+    if (!wasDown && !player.dead && jumpKeys[controlMode].includes(k)) jumpQueued = JUMP_BUFFER;
+
     if (controlMode === 'contra') {
       if (!player.dead) {
         if (!wasDown && k === 'j') {
@@ -1941,7 +2137,6 @@
           if (fireCooldown <= 0) { w.fire(); fireCooldown = w.interval; }
           firingHeld = true;
         }
-        if (!wasDown && k === 'k') jumpQueued = JUMP_BUFFER;
         if (!wasDown && k === 'l' && !player.cooking) {
           player.cooking = true;
           player.cookTime = 0;
@@ -1951,7 +2146,6 @@
       }
     } else {
       if (!wasDown && k === 'q' && !player.dead) cycleWeapon(1);
-      if (!wasDown && !player.dead && (k === ' ' || k === 'w' || k === 'arrowup')) jumpQueued = JUMP_BUFFER;
       if (!wasDown && !player.dead && k === 'e' && !player.cooking) {
         player.cooking = true;
         player.cookTime = 0;
@@ -1977,22 +2171,22 @@
 
     if (DEBUG && !wasDown && k === '1') { if (!unlockedWeapons.has('builder')) { unlockedWeapons.add('builder'); weaponOrder.push('builder'); } switchWeapon('builder'); }
     if (DEBUG && !wasDown && k === '2') { if (!unlockedWeapons.has('laser'))   { unlockedWeapons.add('laser');   weaponOrder.push('laser'); }   switchWeapon('laser'); }
+    if (DEBUG && !wasDown && k === '3') switchWeapon('blade');
 
     keys[k] = true;
 
     if (k === 'r' && player.dead) {
       const caves = generateTerrain();
       spawnTrees(); spawnBushesAndGrass();
-      resetWaves();
       lasers.length = 0;
       packs.length = 0;
       casings.length = 0;
-      groundAliens.length = 0;
-      alienGibs.length = 0;
-      spawnCavePacks(caves);
+      if (!survivalConfig) spawnCavePacks(caves);
       gameStartMs = Date.now();
       finalElapsedMs = null;
       hits = 0;
+      score = 0;
+      xpPopups.length = 0;
       slowmoEnergy = SLOWMO_MAX_MS;
       builderEnergy = BUILDER_MAX_MS;
       builderLocked = false;
@@ -2004,12 +2198,19 @@
       lastTapLeft = lastTapRight = 0;
       killCount = 0;
       nextDropIndex = 0;
-      weaponOrder = DEBUG ? ['mg', 'bazooka', 'dualmg', 'builder', 'laser', 'triplemg', 'quadmg', 'bluelaser'] : ['mg'];
-      unlockedWeapons = DEBUG ? new Set(['mg', 'bazooka', 'dualmg', 'builder', 'laser', 'triplemg', 'quadmg', 'bluelaser']) : new Set(['mg']);
+      weaponOrder = DEBUG ? ['mg', 'bazooka', 'dualmg', 'builder', 'laser', 'triplemg', 'quadmg', 'bluelaser', 'blade'] : ['mg'];
+      unlockedWeapons = DEBUG ? new Set(['mg', 'bazooka', 'dualmg', 'builder', 'laser', 'triplemg', 'quadmg', 'bluelaser', 'blade']) : new Set(['mg']);
       if (!unlockedWeapons.has(weapon)) { weapon = 'mg'; updateWeaponHud(); }
       player.hp = MAX_HP;
       player.dead = false;
       player.deathTimer = 0;
+      player.jumpHeldFrames = 0;
+      player.jetpackActive = false;
+      jetpackFuel = JETPACK_MAX_FUEL;
+      bladeSlices.length = 0;
+      bladePieces.length = 0;
+      sliceStart = null;
+      bladeView.zoom = 1;
       player.x = W / 2; player.y = 20; player.vx = 0; player.vy = 0;
     }
     if (e.key === ' ') e.preventDefault();
@@ -2037,12 +2238,197 @@
 
   let mouseX = 0, mouseY = 0;
   let mouseScreenX = 0;
+  let mouseScreenY = 0;
+  const bladeView = { zoom: 1, x: 0, y: 0 };
+  const bladeSlices = [];
+  const bladePieces = [];
+  let sliceStart = null;
+
+  function bladeModeActive() {
+    return (DEBUG || survivalConfig) && weapon === 'blade' && slowmoActive();
+  }
+
+  function cutBladeSegment(start, end) {
+    const dx = end.x - start.x, dy = end.y - start.y;
+    const length = Math.hypot(dx, dy);
+    if (length < 1) return;
+    sliceEnemyProjectiles(start, end);
+    // Snapshot the visible sprite, then partition its pixels along the drawn line.
+    const targets = [
+      ...groundAliens.filter(a => !a.dead).map(enemy => ({ enemy, ship: false })),
+      ...ufos.map(enemy => ({ enemy, ship: true })),
+    ];
+    for (const { enemy, ship } of targets) {
+      const width = ship ? UFO_W + 8 : 24;
+      const height = ship ? UFO_H + 16 : 22;
+      const x = enemy.x, y = ship ? enemy.y : enemy.y - enemy.h / 2;
+      if (Math.max(start.x, end.x) < x - width / 2 || Math.min(start.x, end.x) > x + width / 2
+        || Math.max(start.y, end.y) < y - height / 2 || Math.min(start.y, end.y) > y + height / 2) continue;
+      const image = document.createElement('canvas');
+      image.width = width * 2; image.height = height * 2;
+      const target = image.getContext('2d');
+      target.scale(2, 2);
+      target.translate(width / 2 - x, height / 2 - y);
+      if (ship) renderUfos(target, [enemy]);
+      else renderGroundAliens(target, [enemy]);
+      const piece = { image, width, height, x, y, angle: 0, vx: enemy.vx || 0, vy: enemy.vy || 0, life: 240 };
+      if (!splitBladePiece(piece, start, end)) continue;
+      if (ship) ufos.splice(ufos.indexOf(enemy), 1);
+      else groundAliens.splice(groundAliens.indexOf(enemy), 1);
+      hits++;
+      killCount++;
+      if (!ship || enemy.state !== 'falling') awardEnemyXp(ship ? 'ufo' : 'alien');
+      awardHitXp(x, y - height / 2);
+    }
+    // Previously severed pieces can also be cut again.
+    for (const piece of [...bladePieces]) {
+      if (piece.fresh) continue;
+      if (splitBladePiece(piece, start, end)) bladePieces.splice(bladePieces.indexOf(piece), 1);
+    }
+    for (const piece of bladePieces) piece.fresh = false;
+    bladeSlices.push({ x0: start.x, y0: start.y, x1: end.x, y1: end.y, life: 350 });
+  }
+
+  function sliceEnemyProjectiles(start, end) {
+    const dx = end.x - start.x, dy = end.y - start.y;
+    const lengthSquared = dx * dx + dy * dy;
+    if (lengthSquared < 1) return;
+    for (let i = lasers.length - 1; i >= 0; i--) {
+      const projectile = lasers[i];
+      const speed = Math.hypot(projectile.vx, projectile.vy) || 1;
+      let cut = null;
+      // Include the visible tail so grazing the bolt also intercepts it.
+      for (let tail = 0; tail <= 4; tail++) {
+        const x = projectile.x - projectile.vx / speed * tail;
+        const y = projectile.y - projectile.vy / speed * tail;
+        const t = Math.max(0, Math.min(1,
+          ((x - start.x) * dx + (y - start.y) * dy) / lengthSquared
+        ));
+        const cutX = start.x + dx * t, cutY = start.y + dy * t;
+        if (Math.hypot(x - cutX, y - cutY) <= 2) {
+          cut = { x: cutX, y: cutY };
+          break;
+        }
+      }
+      if (!cut) continue;
+      lasers.splice(i, 1);
+      flashes.push(
+        { ...cut, r: 5, maxLife: 8, life: 8, color: '#ffffff', explosion: true },
+        { ...cut, r: 8, maxLife: 14, life: 14,
+          color: projectile.green ? '#80ff40' : '#ff8030', explosion: true }
+      );
+      addShake(0.04);
+    }
+  }
+
+  function splitBladePiece(piece, start, end) {
+    const cos = Math.cos(piece.angle), sin = Math.sin(piece.angle);
+    function local(point) {
+      const x = point.x - piece.x, y = point.y - piece.y;
+      return { x: x * cos + y * sin, y: -x * sin + y * cos };
+    }
+    const a = local(start), b = local(end);
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const length = Math.hypot(dx, dy);
+    if (length < 1) return false;
+    const source = piece.image.getContext('2d').getImageData(0, 0, piece.image.width, piece.image.height);
+    const masks = [new Uint8ClampedArray(source.data.length), new Uint8ClampedArray(source.data.length)];
+    const counts = [0, 0];
+    let touched = false;
+    for (let py = 0; py < source.height; py++) {
+      for (let px = 0; px < source.width; px++) {
+        const offset = (py * source.width + px) * 4;
+        if (!source.data[offset + 3]) continue;
+        const x = (px + 0.5) / 2 - piece.width / 2;
+        const y = (py + 0.5) / 2 - piece.height / 2;
+        const distance = (dx * (y - a.y) - dy * (x - a.x)) / length;
+        const along = ((x - a.x) * dx + (y - a.y) * dy) / length;
+        if (Math.abs(distance) < 0.6 && along >= 0 && along <= length) touched = true;
+        const side = distance < 0 ? 0 : 1;
+        masks[side].set(source.data.subarray(offset, offset + 4), offset);
+        counts[side]++;
+      }
+    }
+    if (!touched || counts.some(count => count < 4)) return false;
+    for (let side = 0; side < 2; side++) {
+      const image = document.createElement('canvas');
+      image.width = source.width; image.height = source.height;
+      const target = image.getContext('2d');
+      const pixels = target.createImageData(source.width, source.height);
+      pixels.data.set(masks[side]);
+      target.putImageData(pixels, 0, 0);
+      const collisionPoints = [];
+      for (let py = 0; py < source.height; py++) {
+        for (let px = 0; px < source.width; px++) {
+          if (masks[side][(py * source.width + px) * 4 + 3]) {
+            collisionPoints.push({
+              x: (px + 0.5) / 2 - piece.width / 2,
+              y: (py + 0.5) / 2 - piece.height / 2,
+            });
+          }
+        }
+      }
+      const direction = side === 0 ? -1 : 1;
+      const worldDx = end.x - start.x, worldDy = end.y - start.y;
+      bladePieces.push({ ...piece, image, collisionPoints, fresh: true,
+        vx: piece.vx - worldDy / length * direction * 0.8,
+        vy: piece.vy + worldDx / length * direction * 0.8 - 0.3,
+        spin: direction * 0.025, life: 240 });
+    }
+    return true;
+  }
+
+  function bladePieceCollides(piece, x, y, angle) {
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+    return piece.collisionPoints.some(point => solid(
+      Math.floor(x + point.x * cos - point.y * sin),
+      Math.floor(y + point.x * sin + point.y * cos)
+    ));
+  }
+
+  function updateBladePieces() {
+    for (let i = bladePieces.length - 1; i >= 0; i--) {
+      const piece = bladePieces[i];
+      piece.vy = Math.min(3, piece.vy + 0.08);
+      const radius = Math.hypot(piece.width, piece.height) / 2;
+      const steps = Math.max(1, Math.ceil(Math.max(
+        Math.abs(piece.vx), Math.abs(piece.vy), Math.abs(piece.spin) * radius
+      ) / 0.4));
+      for (let step = 0; step < steps; step++) {
+        const x = piece.x + piece.vx / steps;
+        if (!bladePieceCollides(piece, x, piece.y, piece.angle)) piece.x = x;
+        else piece.vx = 0;
+        const y = piece.y + piece.vy / steps;
+        if (!bladePieceCollides(piece, piece.x, y, piece.angle)) piece.y = y;
+        else {
+          if (piece.vy > 0) {
+            piece.vx *= 0.65;
+            piece.spin *= 0.5;
+          }
+          piece.vy = 0;
+        }
+        const angle = piece.angle + piece.spin / steps;
+        if (!bladePieceCollides(piece, piece.x, piece.y, angle)) piece.angle = angle;
+        else piece.spin = 0;
+      }
+      if (--piece.life <= 0 || piece.y > H + 40) bladePieces.splice(i, 1);
+    }
+  }
+
   function setMouseFromEvent(e) {
-    if (paused || controlMode === 'contra') return;
+    if (paused || (controlMode === 'contra' && weapon !== 'blade')) return;
     const rect = canvas.getBoundingClientRect();
-    mouseScreenX = Math.floor((e.clientX - rect.left) * (W / rect.width));
-    mouseX = mouseScreenX + cameraX;
-    mouseY = Math.floor((e.clientY - rect.top)  * (H / rect.height));
+    mouseScreenX = (e.clientX - rect.left) * (W / rect.width);
+    mouseScreenY = (e.clientY - rect.top) * (H / rect.height);
+    mouseX = cameraX + mouseScreenX;
+    mouseY = mouseScreenY;
+    if (sliceStart && bladeModeActive()) {
+      const end = { x: mouseX, y: mouseY };
+      if (Math.hypot(end.x - sliceStart.x, end.y - sliceStart.y) >= 1) {
+        cutBladeSegment(sliceStart, end);
+        sliceStart = end;
+      }
+    }
   }
 
   window.addEventListener('mousemove', setMouseFromEvent);
@@ -2090,11 +2476,13 @@
   }
 
   window.addEventListener('mousedown', e => {
-    if (controlMode === 'contra') return;
+    if (controlMode === 'contra' && weapon !== 'blade') return;
     setMouseFromEvent(e);
     if (paused) return;
     if (e.button === 2) {
       slowmoHeld = true;
+    } else if (e.button === 0 && bladeModeActive()) {
+      sliceStart = { x: mouseX, y: mouseY };
     } else if (!player.dead) {
       const w = WEAPONS[weapon];
       if (fireCooldown <= 0) { w.fire(); fireCooldown = w.interval; }
@@ -2103,7 +2491,13 @@
   });
 
   window.addEventListener('mouseup', e => {
-    if (controlMode === 'contra') return;
+    if (e.button === 0) {
+      if (sliceStart && bladeModeActive()) {
+        setMouseFromEvent(e);
+      }
+      sliceStart = null;
+    }
+    if (controlMode === 'contra' && weapon !== 'blade') return;
     if (e.button === 2) slowmoHeld = false;
     else firingHeld = false;
   });
@@ -2192,6 +2586,10 @@
   const ufoDebris = [];
 
   function bisectUfo(u, beamX, beamY, beamUx, beamUy) {
+    if (u.state === 'alive' || u.state === 'entering') {
+      awardEnemyXp('ufo');
+      awardHitXp(u.x, u.y - UFO_H / 2);
+    }
     const idx2 = ufos.indexOf(u);
     if (idx2 !== -1) ufos.splice(idx2, 1);
     ejectCrewFromUfo(u);
@@ -2199,7 +2597,7 @@
     killCount++;
     hits++;
     hitStopFrames = Math.max(hitStopFrames, 3);
-    if (!DEBUG && nextDropIndex < WEAPON_DROPS.length && killCount >= WEAPON_DROPS[nextDropIndex].kill) {
+    if (!survivalConfig && !DEBUG && nextDropIndex < WEAPON_DROPS.length && killCount >= WEAPON_DROPS[nextDropIndex].kill) {
       spawnPack(u.x + (Math.random() - 0.5) * 20, WEAPON_DROPS[nextDropIndex].kind);
       nextDropIndex++;
     }
@@ -2242,7 +2640,7 @@
         color: Math.random() < 0.5 ? '#ffe060' : '#ff8030',
       });
     }
-    if (Math.random() < 0.6) spawnPack(u.x + (Math.random() - 0.5) * 40);
+    if (!survivalConfig && Math.random() < 0.6) spawnPack(u.x + (Math.random() - 0.5) * 40);
   }
 
   function updateUfoDebris() {
@@ -3526,7 +3924,7 @@
         ctx.font = '6px monospace';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'bottom';
-        ctx.fillStyle = '#000'; ctx.fillText(label, x + 1, y - 4);
+        ctx.fillStyle = '#000'; ctx.fillText(label, x + 0.5, y - 4.5);
         ctx.fillStyle = '#ffffff'; ctx.fillText(label, x, y - 5);
         ctx.textAlign = 'start';
         ctx.textBaseline = 'alphabetic';
@@ -3579,13 +3977,13 @@
   let waveIndex = 0;
   let interWaveDelay = 0;
 
-  function spawnWave(count, hpMult, alienCount) {
+  function spawnWave(count, hpMult, alienCount, objects = []) {
     waveBannerText = 'WAVE ' + (waveIndex + 1);
     waveBannerTime = 120;
     const yMin = 14, yMax = 96;
-    const ySlot = (yMax - yMin) / count;
+    const ySlot = (yMax - yMin) / Math.max(count, 1);
     const yJitter = ySlot * 0.15;
-    const xSlot = (WORLD_W - 40) / count;
+    const xSlot = (WORLD_W - 40) / Math.max(count, 1);
     const xOrder = Array.from({ length: count }, (_, i) => i);
     for (let i = xOrder.length - 1; i > 0; i--) {
       const j = (Math.random() * (i + 1)) | 0;
@@ -3613,10 +4011,31 @@
       });
     }
 
-    const gCount = alienCount || 1;
-    for (let i = 0; i < gCount; i++) {
+    for (let i = 0; i < alienCount; i++) {
       const gx = 40 + Math.random() * (WORLD_W - 80);
-      spawnGroundAlien(gx, undefined, 0, 0, 12 + waveIndex * 2);
+      const hp = survivalConfig ? Math.round(12 * hpMult) : 12 + waveIndex * 2;
+      spawnGroundAlien(gx, undefined, 0, 0, hp);
+    }
+    for (const object of objects) {
+      const x = 20 + Math.random() * (WORLD_W - 40);
+      if (object === 'health') {
+        if (packs.length >= 12) packs.shift();
+        spawnPack(x);
+      }
+      if (object === 'physics-ball') {
+        if (physBalls.length >= 12) physBalls.shift();
+        spawnBall(x, 12, 5, 0, 0);
+      }
+    }
+  }
+
+  function startCurrentWave() {
+    if (survivalRun) {
+      const wave = survivalRun.step(waveIndex + 1);
+      spawnWave(wave.ufos, wave.healthMultiplier, wave.aliens, wave.objects);
+    } else {
+      const wave = waveSpec(waveIndex);
+      spawnWave(wave.count, wave.hpMult, wave.groundAliens);
     }
   }
 
@@ -3625,15 +4044,24 @@
     ufoDebris.length = 0;
     groundAliens.length = 0;
     alienGibs.length = 0;
-    waveIndex = 0;
+    waveIndex = startWave - 1;
     dayProgress = 0;
     interWaveDelay = 0;
-    const w = waveSpec(0);
-    spawnWave(w.count, w.hpMult, w.groundAliens);
+    if (survivalConfig) {
+      physBalls.length = 0;
+      survivalRun = progression.createRun(survivalConfig, rotationSeed);
+      runXp = 0;
+      for (let number = 1; number < startWave; number++) {
+        runXp += progression.clearXp(survivalConfig, survivalRun.step(number));
+      }
+      grantXp(0);
+    }
+    startCurrentWave();
   }
 
   function damageUfo(u, dmg, shuntVx, shuntVy) {
-    if (u.state !== 'alive' && u.state !== 'entering') return;
+    if ((u.state !== 'alive' && u.state !== 'entering') || dmg <= 0) return;
+    awardHitXp(u.x, u.y - UFO_H / 2);
     u.hp -= dmg;
     u.hitFlash = 6;
     hits++;
@@ -3650,8 +4078,9 @@
       }
       if (shuntVy !== undefined) u.vy += shuntVy;
       killCount++;
+      awardEnemyXp('ufo');
       hitStopFrames = Math.max(hitStopFrames, 2);
-      if (!DEBUG && nextDropIndex < WEAPON_DROPS.length && killCount >= WEAPON_DROPS[nextDropIndex].kill) {
+      if (!survivalConfig && !DEBUG && nextDropIndex < WEAPON_DROPS.length && killCount >= WEAPON_DROPS[nextDropIndex].kill) {
         spawnPack(u.x + (Math.random() - 0.5) * 20, WEAPON_DROPS[nextDropIndex].kind);
         nextDropIndex++;
       }
@@ -3672,6 +4101,7 @@
       const dist = Math.hypot(dx, dy);
       if (dist >= UFO_DEATH_BLAST_RADIUS) continue;
       const splashDmg = Math.ceil(u.maxHp * 0.15);
+      awardHitXp(u.x, u.y - UFO_H / 2);
       u.hp -= splashDmg;
       u.hitFlash = 6;
       const knock = dist || 1;
@@ -3684,8 +4114,9 @@
         u.state = 'falling';
         u.vy = 0.5 + Math.random() * 0.5;
         killCount++;
+        awardEnemyXp('ufo');
         hitStopFrames = Math.max(hitStopFrames, 2);
-        if (!DEBUG && nextDropIndex < WEAPON_DROPS.length && killCount >= WEAPON_DROPS[nextDropIndex].kill) {
+        if (!survivalConfig && !DEBUG && nextDropIndex < WEAPON_DROPS.length && killCount >= WEAPON_DROPS[nextDropIndex].kill) {
           spawnPack(u.x + (Math.random() - 0.5) * 20, WEAPON_DROPS[nextDropIndex].kind);
           nextDropIndex++;
         }
@@ -3751,7 +4182,7 @@
         }
         if (inTerrain || u.y > H + 20) {
           explode(u.x, Math.min(H - 1, belly), 22, 60, 70, 0.3);
-          if (Math.random() < 0.6) spawnPack(u.x + (Math.random() - 0.5) * 40);
+          if (!survivalConfig && Math.random() < 0.6) spawnPack(u.x + (Math.random() - 0.5) * 40);
           ufos.splice(i, 1);
         }
         continue;
@@ -3806,12 +4237,13 @@
         }
       }
     }
-    if (ufos.length === 0 && groundAliens.length === 0) {
-      if (interWaveDelay <= 0) interWaveDelay = 180;
-      else if (--interWaveDelay === 0) {
+    if (!player.dead && ufos.length === 0 && groundAliens.length === 0) {
+      if (interWaveDelay <= 0) {
+        interWaveDelay = 180;
+        if (survivalConfig) grantXp(survivalConfig.xp.waveClear);
+      } else if (--interWaveDelay === 0) {
         waveIndex++;
-        const w = waveSpec(waveIndex);
-        spawnWave(w.count, w.hpMult, w.groundAliens);
+        startCurrentWave();
       }
     }
   }
@@ -3894,14 +4326,15 @@
   ufoBuffer.height = UFO_H + 12;
   const ubctx = ufoBuffer.getContext('2d');
 
-  function renderUfos() {
-    for (const u of ufos) {
+  function renderUfos(target = ctx, ships = ufos) {
+    const ctx = target;
+    for (const u of ships) {
       ctx.save();
       if (u.state === 'falling') {
         ctx.translate(u.x, u.y);
         ctx.rotate(u.spinAngle !== undefined ? u.spinAngle : Math.sin(u.y * 0.1) * 0.6);
         ctx.translate(-u.x, -u.y);
-        if (Math.random() < 0.6) {
+        if (target === canvas.getContext('2d') && Math.random() < 0.6) {
           flashes.push({
             x: u.x + (Math.random() - 0.5) * 6,
             y: u.y - 2 + Math.random() * 4,
@@ -3978,7 +4411,7 @@
         });
       }
 
-      if (u.state === 'alive' || u.state === 'entering') {
+      if (target === canvas.getContext('2d') && (u.state === 'alive' || u.state === 'entering')) {
         const hpW = UFO_W;
         const hpx = Math.floor(x - hpW / 2);
         const hpy = Math.floor(y - 8);
@@ -4016,6 +4449,32 @@
 
   let gameStartMs = Date.now();
   let finalElapsedMs = null;
+  let score = 0;
+  const xpPopups = [];
+
+  function grantXp(amount) {
+    runXp += amount;
+    for (const unlock of survivalConfig.unlocks) {
+      if (runXp < unlock.xp || unlockedWeapons.has(unlock.weapon)) continue;
+      unlockedWeapons.add(unlock.weapon);
+      weaponOrder.push(unlock.weapon);
+      weaponLabelText = 'UNLOCKED ' + WEAPONS[unlock.weapon].name;
+      weaponLabelTime = 120;
+    }
+  }
+
+  function awardEnemyXp(type) {
+    if (survivalConfig && !player.dead) grantXp(survivalConfig.xp[type]);
+  }
+
+  function awardHitXp(x, y) {
+    if (survivalConfig) return;
+    score++;
+    // Keep consecutive hits readable without stacking labels at the same height.
+    const nearby = xpPopups.filter(popup => Math.abs(popup.x - x) < 12 && Math.abs(popup.y - y) < 10);
+    xpPopups.push({ x, y: y - 3 - nearby.length * 7, life: 30 });
+  }
+
   let hits = 0;
   let killCount = 0;
   const WEAPON_DROPS = [
@@ -4056,7 +4515,7 @@
 
   const initCaves = generateTerrain();
   spawnTrees(); spawnBushesAndGrass();
-  spawnCavePacks(initCaves);
+  if (!survivalConfig) spawnCavePacks(initCaves);
   resetWaves();
 
   if (DEBUG) {
@@ -4085,6 +4544,12 @@
 
     const frames = elapsed / TICK_MS;
     updateSlowmoEnergy();
+    const bladeActive = bladeModeActive();
+    if (!bladeActive) sliceStart = null;
+    for (let i = bladeSlices.length - 1; i >= 0; i--) {
+      bladeSlices[i].life -= elapsed;
+      if (bladeSlices[i].life <= 0) bladeSlices.splice(i, 1);
+    }
     updateBuilderEnergy();
     if (paused) {
       tickAccum = 0;
@@ -4139,6 +4604,7 @@
       updateGroundAliens();
       updateUfos();
       updateUfoDebris();
+      updateBladePieces();
       updateHullDebris();
       updateLasers();
       for (let i = playerBeams.length - 1; i >= 0; i--) {
@@ -4153,11 +4619,16 @@
       if (introTimer > 0) introTimer--;
       if (waveBannerTime > 0) waveBannerTime--;
       if (dashCooldown > 0) dashCooldown--;
-      if (!player.dead && Math.random() < 0.0007 && packs.length < 4) {
+      if (!survivalConfig && !player.dead && Math.random() < 0.0007 && packs.length < 4) {
         spawnPack(20 + Math.random() * (WORLD_W - 40));
       }
       updateBloods();
       updateFlashes();
+      for (let i = xpPopups.length - 1; i >= 0; i--) {
+        const popup = xpPopups[i];
+        popup.y -= 0.35;
+        if (--popup.life <= 0) xpPopups.splice(i, 1);
+      }
     }
     render();
     requestAnimationFrame(loop);
